@@ -1,4 +1,4 @@
-// Copyright IBM Corp. 2019, 2025
+// Copyright IBM Corp. 2019, 2026
 // SPDX-License-Identifier: MPL-2.0
 
 package elasticsearch
@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 
@@ -25,6 +26,8 @@ const (
 
 var _ dbplugin.Database = (*Elasticsearch)(nil)
 
+var errNotInitialized = errors.New("elasticsearch client is not initialized")
+
 // New returns a new Elasticsearch instance
 func New() (interface{}, error) {
 	db := &Elasticsearch{}
@@ -39,6 +42,7 @@ type Elasticsearch struct {
 
 	// The root credential config.
 	config map[string]interface{}
+	client *Client
 
 	usernameProducer template.StringTemplate
 }
@@ -75,6 +79,10 @@ func (es *Elasticsearch) SecretValues() map[string]string {
 // Initialize is called on `$ vault write database/config/:db-name`,
 // or when you do a creds call after Vault's been restarted.
 func (es *Elasticsearch) Initialize(ctx context.Context, req dbplugin.InitializeRequest) (dbplugin.InitializeResponse, error) {
+	es.mux.Lock()
+	defer es.mux.Unlock()
+
+	req.Config = maps.Clone(req.Config)
 	usernameTemplate, err := strutil.GetString(req.Config, "username_template")
 	if err != nil {
 		return dbplugin.InitializeResponse{}, fmt.Errorf("failed to retrieve username_template: %w", err)
@@ -142,17 +150,20 @@ func (es *Elasticsearch) Initialize(ctx context.Context, req dbplugin.Initialize
 		// be no err from the call. However, if something is misconfigured, this will yield
 		// an error response, which will be described in the returned error.
 		if _, err := client.GetRole(ctx, "vault-test"); err != nil {
+			client.CloseIdleConnections()
 			return dbplugin.InitializeResponse{}, errwrap.Wrapf("client test of getting a role failed: {{err}}", err)
 		}
 	}
 
-	// Everything's working, write the new config to memory and storage.
-	es.mux.Lock()
-	defer es.mux.Unlock()
+	// Replace the client only after verification, while no requests can use the old pool.
+	if es.client != nil {
+		es.client.CloseIdleConnections()
+	}
+	es.client = client
 	es.usernameProducer = up
 	es.config = req.Config
 	resp := dbplugin.InitializeResponse{
-		Config: req.Config,
+		Config: maps.Clone(req.Config),
 	}
 	return resp, nil
 }
@@ -161,6 +172,12 @@ func (es *Elasticsearch) Initialize(ctx context.Context, req dbplugin.Initialize
 // and it's the first time anything is touched from `$ vault write database/roles/:role-name`.
 // This is likely to be the highest-throughput method for this plugin.
 func (es *Elasticsearch) NewUser(ctx context.Context, req dbplugin.NewUserRequest) (dbplugin.NewUserResponse, error) {
+	es.mux.RLock()
+	defer es.mux.RUnlock()
+	if es.client == nil {
+		return dbplugin.NewUserResponse{}, errNotInitialized
+	}
+
 	username, err := es.usernameProducer.Generate(req.UsernameConfig)
 	if err != nil {
 		return dbplugin.NewUserResponse{}, err
@@ -176,14 +193,7 @@ func (es *Elasticsearch) NewUser(ctx context.Context, req dbplugin.NewUserReques
 		Roles:    stmt.PreexistingRoles,
 	}
 
-	// Don't let anyone write the config while we're using it for our current client.
-	es.mux.RLock()
-	defer es.mux.RUnlock()
-
-	client, err := buildClient(es.config)
-	if err != nil {
-		return dbplugin.NewUserResponse{}, errwrap.Wrapf("unable to get client: {{err}}", err)
-	}
+	client := es.client
 
 	// If the RoleToCreate map has been populated with any data, we have one role to create.
 	// There can either be one RoleToCreate and no PreexistingRoles, or >= 1 PreexistingRoles
@@ -210,10 +220,10 @@ func (es *Elasticsearch) DeleteUser(ctx context.Context, req dbplugin.DeleteUser
 	es.mux.RLock()
 	defer es.mux.RUnlock()
 
-	client, err := buildClient(es.config)
-	if err != nil {
-		return dbplugin.DeleteUserResponse{}, errwrap.Wrapf("unable to get client: {{err}}", err)
+	if es.client == nil {
+		return dbplugin.DeleteUserResponse{}, errNotInitialized
 	}
+	client := es.client
 
 	var errs *multierror.Error
 	// If the role already doesn't exist, either it wasn't created for this
@@ -238,10 +248,10 @@ func (es *Elasticsearch) UpdateUser(ctx context.Context, req dbplugin.UpdateUser
 	es.mux.Lock()
 	defer es.mux.Unlock()
 
-	client, err := buildClient(es.config)
-	if err != nil {
-		return dbplugin.UpdateUserResponse{}, fmt.Errorf("unable to get client: %w", err)
+	if es.client == nil {
+		return dbplugin.UpdateUserResponse{}, errNotInitialized
 	}
+	client := es.client
 
 	if req.Password != nil {
 		if err := client.ChangePassword(ctx, req.Username, req.Password.NewPassword); err != nil {
@@ -254,8 +264,14 @@ func (es *Elasticsearch) UpdateUser(ctx context.Context, req dbplugin.UpdateUser
 	return dbplugin.UpdateUserResponse{}, nil
 }
 
-// Close for Elasticsearch is a NOOP, nothing to close
+// Close releases the connection pool after in-flight operations finish.
 func (es *Elasticsearch) Close() error {
+	es.mux.Lock()
+	defer es.mux.Unlock()
+	if es.client != nil {
+		es.client.CloseIdleConnections()
+		es.client = nil
+	}
 	return nil
 }
 

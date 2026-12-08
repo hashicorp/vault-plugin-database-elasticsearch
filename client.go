@@ -1,4 +1,4 @@
-// Copyright IBM Corp. 2019, 2025
+// Copyright IBM Corp. 2019, 2026
 // SPDX-License-Identifier: MPL-2.0
 
 package elasticsearch
@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"path"
 
+	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/go-retryablehttp"
 	"github.com/hashicorp/go-rootcerts"
 )
@@ -90,7 +91,9 @@ func NewClient(config *ClientConfig) (*Client, error) {
 			}
 		}
 
-		client.HTTPClient.Transport = &http.Transport{TLSClientConfig: conf}
+		transport := cleanhttp.DefaultPooledTransport()
+		transport.TLSClientConfig = conf
+		client.HTTPClient.Transport = transport
 	}
 	c := &Client{
 		username:     config.Username,
@@ -112,6 +115,11 @@ type Client struct {
 	baseURL      string
 	securityPath string
 	client       *retryablehttp.Client
+}
+
+// CloseIdleConnections releases unused connections in the client's HTTP transport.
+func (c *Client) CloseIdleConnections() {
+	c.client.HTTPClient.CloseIdleConnections()
 }
 
 // Role management

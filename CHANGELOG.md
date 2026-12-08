@@ -1,3 +1,9 @@
+## Unreleased
+
+BUG FIXES:
+
+* Reuse Elasticsearch HTTP connection pools and release them during reconfiguration and shutdown to prevent connection and goroutine leaks.
+
 ## v0.21.1
 ### October 23, 2026
 
